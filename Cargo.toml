@@ -1,0 +1,32 @@
+[package]
+name = "blind-bind"
+version = "0.1.0"
+edition = "2021"
+description = "Bind keys and mouse buttons to keys your keyboard does not have"
+publish = false
+
+[dependencies]
+arc-swap = "1.9"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.37"
+egui-pop-phosphor = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.27"
+windows = { version = "0.62", features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
