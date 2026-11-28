@@ -110,7 +110,10 @@ pub fn install(ctx: &egui::Context) {
             style.spacing.button_padding = egui::vec2(6.0, 4.0);
             style.spacing.menu_margin = egui::Margin::same(8);
             style.spacing.window_margin = egui::Margin::same(0);
-            style.debug.show_unaligned = false;
+            #[cfg(debug_assertions)]
+            {
+                style.debug.show_unaligned = false;
+            }
         });
     }
 }

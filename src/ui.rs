@@ -130,6 +130,10 @@ impl BlindBind {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             self.paint_while_hidden = true;
         }
+        if crate::detect::session_ending() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
             self.hide_to_background(ctx);
         }
@@ -149,6 +153,7 @@ impl BlindBind {
         use windows::core::{w, PCWSTR};
         if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), w!("Blind-Binder")) } {
             self.hwnd = hwnd.0 as isize;
+            crate::detect::arm_session_watch(self.hwnd);
         }
     }
 

@@ -1,4 +1,70 @@
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
 use crate::model::LayoutFamily;
+
+static SESSION_END: AtomicBool = AtomicBool::new(false);
+static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static WATCH_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// True after Windows has confirmed sign-out, shutdown, or an installer close.
+pub fn session_ending() -> bool {
+    SESSION_END.load(Ordering::SeqCst)
+}
+
+/// Closing the window hides Blind-Binder in the tray, so Setup cannot replace a
+/// running copy unless the window agrees to `WM_QUERYENDSESSION` and then exits
+/// on `WM_ENDSESSION`.
+pub fn arm_session_watch(hwnd: isize) {
+    if hwnd == 0
+        || WATCH_ARMED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_WNDPROC};
+
+    unsafe {
+        let prev = SetWindowLongPtrW(
+            HWND(hwnd as *mut std::ffi::c_void),
+            GWLP_WNDPROC,
+            session_wndproc as *const () as usize as isize,
+        );
+        if prev == 0 {
+            WATCH_ARMED.store(false, Ordering::SeqCst);
+            return;
+        }
+        PREV_WNDPROC.store(prev, Ordering::SeqCst);
+    }
+}
+
+unsafe extern "system" fn session_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, PostQuitMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WNDPROC,
+    };
+
+    if msg == WM_QUERYENDSESSION {
+        return LRESULT(1);
+    }
+    if msg == WM_ENDSESSION && wparam.0 != 0 {
+        SESSION_END.store(true, Ordering::SeqCst);
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    let prev = PREV_WNDPROC.load(Ordering::SeqCst);
+    if prev == 0 {
+        return LRESULT(0);
+    }
+    let prev: WNDPROC = unsafe { std::mem::transmute(prev) };
+    unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
+}
 
 pub struct DetectedKeyboard {
     pub layout: LayoutFamily,
