@@ -184,7 +184,7 @@ fn focus_existing() {
         let count = GetWindowTextW(hwnd, &mut buf);
         if count > 0 {
             let title = String::from_utf16_lossy(&buf[..count as usize]);
-            if title == "Blind Bind" {
+            if title == "Blind-Binder" {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 if found.0 != 0 {

@@ -126,6 +126,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui-pop-phosphor",
+ "image",
  "serde",
  "serde_json",
  "tray-icon",

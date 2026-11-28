@@ -61,8 +61,11 @@ pub fn rows(layout: LayoutFamily, size: BoardSize) -> Vec<Vec<Slot>> {
         BoardSize::Tkl => tkl(iso),
         BoardSize::Full => {
             let mut rows = tkl(iso);
-            push(
+            // The function row is 0.325 units short of the number row once the
+            // gap between keys is 1/8 of a key, which is how the board is drawn.
+            push_at(
                 &mut rows[0],
+                0.775,
                 &[
                     u(Key::NumLock),
                     u(Key::NumDivide),
@@ -96,6 +99,8 @@ fn tkl(iso: bool) -> Vec<Vec<Slot>> {
         &mut rows[2],
         &[u(Key::Delete), u(Key::End), u(Key::PageDown)],
     );
+    // Same width as the navigation cluster so the numpad shares one column.
+    push(&mut rows[3], &[g(1.0), g(1.0), g(1.0)]);
     push(&mut rows[4], &[g(1.0), u(Key::Up), g(1.0)]);
     push(&mut rows[5], &[u(Key::Left), u(Key::Down), u(Key::Right)]);
     rows
@@ -140,7 +145,11 @@ fn fkey(n: u8) -> Key {
 }
 
 fn push(row: &mut Vec<Slot>, slots: &[Slot]) {
-    row.push(g(0.45));
+    push_at(row, 0.45, slots);
+}
+
+fn push_at(row: &mut Vec<Slot>, lead: f32, slots: &[Slot]) {
+    row.push(g(lead));
     row.extend_from_slice(slots);
 }
 
@@ -712,10 +721,12 @@ fn fixed_legend(key: Key) -> &'static str {
         Key::Delete => "Del",
         Key::End => "End",
         Key::PageDown => "PD",
-        Key::Left => "←",
-        Key::Up => "↑",
-        Key::Down => "↓",
-        Key::Right => "→",
+        // Phosphor arrows. The text font has no arrow glyphs, so these
+        // codepoints resolve from the icon font loaded with the UI.
+        Key::Left => "\u{E058}",
+        Key::Up => "\u{E08E}",
+        Key::Down => "\u{E03E}",
+        Key::Right => "\u{E06C}",
         Key::NumLock => "Nl",
         Key::NumDivide => "N/",
         Key::NumMultiply => "N*",
@@ -969,6 +980,46 @@ mod tests {
         assert!(present.contains(&Key::F1));
         assert!(!present.contains(&Key::Num7));
         assert!(!present.contains(&Key::NumEnter));
+    }
+
+    fn key_x(rows: &[Vec<Slot>], key: Key) -> f32 {
+        key_x_at(rows, key, 32.0, 4.0)
+    }
+
+    fn key_x_at(rows: &[Vec<Slot>], key: Key, unit: f32, gap: f32) -> f32 {
+        for row in rows {
+            let mut x = 0.0;
+            for (index, slot) in row.iter().enumerate() {
+                if index > 0 {
+                    x += gap;
+                }
+                if slot.key == Some(key) {
+                    return x;
+                }
+                x += slot_width(*slot, unit, gap);
+            }
+        }
+        panic!("missing {key:?}");
+    }
+
+    #[test]
+    fn full_numpad_shares_one_column() {
+        let rows = rows(LayoutFamily::Qwerty, BoardSize::Full);
+        let lock = key_x(&rows, Key::NumLock);
+        let seven = key_x(&rows, Key::Num7);
+        let four = key_x(&rows, Key::Num4);
+        let one = key_x(&rows, Key::Num1);
+        let zero = key_x(&rows, Key::Num0);
+        let up = key_x(&rows, Key::Up);
+        let down = key_x(&rows, Key::Down);
+        assert!(
+            (seven - lock).abs() <= 1.0
+                && (four - lock).abs() <= 1.0
+                && (one - lock).abs() <= 1.0
+                && (zero - lock).abs() <= 1.0
+                && (up - down).abs() <= 1.0,
+            "lock {lock} 7 {seven} 4 {four} 1 {one} 0 {zero} up {up} down {down}"
+        );
     }
 
     #[test]

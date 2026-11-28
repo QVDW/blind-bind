@@ -26,6 +26,7 @@ pub struct BlindBind {
     pending: Option<Source>,
     editing: Option<usize>,
     picker_open: bool,
+    picker_query: String,
     capturing: bool,
     snapshot: Arc<ArcSwap<Snapshot>>,
     capture_rx: Receiver<Source>,
@@ -39,6 +40,7 @@ pub struct BlindBind {
     applied_dark: Option<bool>,
     last_poll: Instant,
     icon: Vec<u8>,
+    logo: Option<egui::TextureHandle>,
     deferred_key: Option<(Source, Instant)>,
 }
 
@@ -65,6 +67,7 @@ impl BlindBind {
             pending: None,
             editing: None,
             picker_open: false,
+            picker_query: String::new(),
             capturing: false,
             snapshot,
             capture_rx: rx,
@@ -78,6 +81,7 @@ impl BlindBind {
             applied_dark: None,
             last_poll: Instant::now(),
             icon,
+            logo: None,
             deferred_key: None,
         };
         app.publish();
@@ -127,8 +131,7 @@ impl BlindBind {
             self.paint_while_hidden = true;
         }
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hide_to_background(ctx);
         }
         if self.capturing {
             ctx.request_repaint();
@@ -144,7 +147,7 @@ impl BlindBind {
         }
         use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
         use windows::core::{w, PCWSTR};
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), w!("Blind Bind")) } {
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), w!("Blind-Binder")) } {
             self.hwnd = hwnd.0 as isize;
         }
     }
@@ -279,6 +282,7 @@ impl BlindBind {
         self.editing = None;
         self.capturing = false;
         self.deferred_key = None;
+        self.picker_query.clear();
         self.picker_open = true;
         if changed {
             self.save();
@@ -289,7 +293,7 @@ impl BlindBind {
         if self.tray.is_some() {
             return;
         }
-        let Ok(icon) = tray_icon::Icon::from_rgba(self.icon.clone(), 32, 32) else {
+        let Ok(icon) = tray_icon::Icon::from_rgba(self.icon.clone(), 64, 64) else {
             return;
         };
         let menu = tray_icon::menu::Menu::new();
@@ -311,15 +315,16 @@ impl BlindBind {
             .with_icon(icon)
             .with_tooltip(Self::tray_tip(self.config.enabled))
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .ok();
     }
 
     fn tray_tip(enabled: bool) -> &'static str {
         if enabled {
-            "Blind Bind"
+            "Blind-Binder"
         } else {
-            "Blind Bind off"
+            "Blind-Binder off"
         }
     }
 
@@ -342,8 +347,7 @@ impl BlindBind {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if event.id == "show" {
-                self.hide_on_start = false;
-                show_window(ctx);
+                self.reveal(ctx);
             } else if event.id == "bindings" {
                 if let Some(item) = &self.tray_bindings {
                     self.config.enabled = item.is_checked();
@@ -352,7 +356,35 @@ impl BlindBind {
                 }
             }
         }
-        while TrayIconEvent::receiver().try_recv().is_ok() {}
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            let open = match event {
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if open {
+                self.reveal(ctx);
+            }
+        }
+    }
+
+    fn hide_to_background(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        set_hwnd_visible(self.hwnd, false);
+    }
+
+    fn reveal(&mut self, ctx: &egui::Context) {
+        self.hide_on_start = false;
+        set_hwnd_visible(self.hwnd, true);
+        show_window(ctx);
     }
 
     fn choose_target(&mut self, target: Output) {
@@ -397,6 +429,7 @@ impl BlindBind {
         self.picker_open = false;
         self.pending = None;
         self.editing = None;
+        self.picker_query.clear();
     }
 
     fn start_add(&mut self) {
@@ -416,6 +449,33 @@ impl BlindBind {
         self.editing = Some(index);
         self.capturing = false;
         self.deferred_key = None;
+        self.picker_query.clear();
+        self.picker_open = true;
+    }
+
+    fn on_board(&mut self, source: Source) {
+        if self.capturing {
+            self.accept_source(source);
+            return;
+        }
+        if self.picker_open {
+            return;
+        }
+        if let Some(index) = self
+            .config
+            .bindings
+            .iter()
+            .position(|binding| binding.source == source)
+        {
+            self.start_edit(index);
+            return;
+        }
+        if source_taken(source, &self.config.bindings) {
+            return;
+        }
+        self.pending = Some(source);
+        self.editing = None;
+        self.picker_query.clear();
         self.picker_open = true;
     }
 }
@@ -438,7 +498,11 @@ impl eframe::App for BlindBind {
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 self.header(ui, &palette);
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                if let Some(source) = self.board(ui, &palette) {
+                    self.on_board(source);
+                }
+                ui.add_space(10.0);
                 self.binding_list(ui, &palette);
             });
         if self.picker_open {
@@ -452,25 +516,231 @@ impl eframe::App for BlindBind {
 }
 
 impl BlindBind {
+    fn board(&self, ui: &mut egui::Ui, palette: &Palette) -> Option<Source> {
+        let family = self.layout();
+        let rows = layout::rows(family, self.config.size);
+        let pad = 14.0;
+        let avail = ui.available_width();
+        let inner = (avail - pad * 2.0).max(160.0);
+        let probe = 40.0;
+        let probe_gap = probe * 0.125;
+        let natural = layout::keyboard_width(&rows, probe, probe_gap).max(1.0);
+        let unit = (probe * (inner / natural)).clamp(16.0, 40.0);
+        let gap = unit * 0.125;
+        let board_w = layout::keyboard_width(&rows, unit, gap);
+        let key_h = unit;
+        let row_gap = gap;
+        let rows_h = rows.len() as f32 * key_h + rows.len().saturating_sub(1) as f32 * row_gap;
+        let deck_w = (board_w + pad * 2.0).min(avail);
+        let deck_h = rows_h + pad * 2.0;
+        let hint_h = 20.0;
+        let block_h = deck_h + 8.0 + hint_h;
+
+        let top = ui.cursor().min;
+        ui.add_space(block_h);
+        let area = Rect::from_min_size(top, vec2(avail, block_h));
+        let deck = Rect::from_center_size(
+            pos2(area.center().x, area.top() + deck_h * 0.5),
+            vec2(deck_w, deck_h),
+        );
+        let stroke = if self.capturing {
+            let wave = (ui.input(|input| input.time) as f32 * 2.8).sin() * 0.5 + 0.5;
+            let alpha = (120.0 + 135.0 * wave) as u8;
+            Stroke::new(
+                1.6,
+                Color32::from_rgba_unmultiplied(
+                    palette.accent.r(),
+                    palette.accent.g(),
+                    palette.accent.b(),
+                    alpha,
+                ),
+            )
+        } else {
+            Stroke::new(1.0, palette.line)
+        };
+        ui.painter().rect(
+            deck,
+            CornerRadius::same(12),
+            palette.deck,
+            stroke,
+            StrokeKind::Inside,
+        );
+
+        let origin = pos2(deck.center().x - board_w * 0.5, deck.top() + pad);
+        let mut clicked = None;
+        let mut y = origin.y;
+        for row in &rows {
+            let mut x = origin.x;
+            for slot in row {
+                let w = layout::slot_width(*slot, unit, gap);
+                if let Some(key) = slot.key {
+                    let rect = Rect::from_min_size(pos2(x, y), vec2(w, key_h));
+                    let source = Source::Key(key);
+                    let (mut legend, tip, sub, kind) = self.cap_for(source, family);
+                    if sub.is_none() {
+                        if let Some(longer) = wide_legend(key, w) {
+                            legend = longer;
+                        }
+                    }
+                    let sense = if kind == CapKind::Dim {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    };
+                    let response = ui.interact(rect, ui.scope_id().with(("board", key)), sense);
+                    paint_cap(
+                        ui.painter(),
+                        rect,
+                        &legend,
+                        sub.as_deref(),
+                        kind,
+                        response.hovered(),
+                        palette,
+                    );
+                    if response.clicked() {
+                        clicked = Some(source);
+                    }
+                    response.on_hover_text(tip);
+                }
+                x += w + gap;
+            }
+            y += key_h + row_gap;
+        }
+
+        let hint = if self.capturing {
+            "Press a key or mouse button"
+        } else if self.config.bindings.is_empty() {
+            "Click a key to choose what it types"
+        } else {
+            "Gold letters are what that key types"
+        };
+        let galley = ui.painter().layout_no_wrap(
+            hint.to_owned(),
+            FontId::proportional(12.0),
+            palette.muted,
+        );
+        ui.painter().galley(
+            pos2(
+                area.center().x - galley.size().x * 0.5,
+                deck.bottom() + 8.0,
+            ),
+            galley,
+            palette.muted,
+        );
+
+        ui.add_space(2.0);
+        if let Some(source) = self.mouse_row(ui, palette) {
+            clicked = Some(source);
+        }
+        clicked
+    }
+
+    fn mouse_buttons(&self) -> Vec<MouseButton> {
+        let mut buttons = MouseButton::standard().to_vec();
+        for extra in &self.config.extra_buttons {
+            let button = MouseButton::Extra(*extra);
+            if !buttons.contains(&button) {
+                buttons.push(button);
+            }
+        }
+        buttons
+    }
+
+    fn mouse_row(&self, ui: &mut egui::Ui, palette: &Palette) -> Option<Source> {
+        let family = self.layout();
+        let mut specs = Vec::new();
+        for button in self.mouse_buttons() {
+            let source = Source::Mouse(button);
+            let (legend, tip, sub, kind) = self.cap_for(source, family);
+            let width = chip_width(&legend)
+                .max(sub.as_deref().map(chip_width).unwrap_or(0.0))
+                .max(44.0);
+            specs.push((source, legend, tip, sub, kind, width));
+        }
+        let total = 58.0 + specs.iter().map(|spec| spec.5 + 6.0).sum::<f32>();
+        let avail = ui.available_width();
+        let mut chosen = None;
+        ui.allocate_ui_with_layout(
+            vec2(avail, 38.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(((avail - total).max(0.0)) * 0.5);
+                ui.label(RichText::new("Mouse").color(palette.muted).size(12.0));
+                for (source, legend, tip, sub, kind, width) in &specs {
+                    if keycap(ui, legend, tip, *width, 36.0, *kind, sub.as_deref(), palette).clicked()
+                    {
+                        chosen = Some(*source);
+                    }
+                }
+            },
+        );
+        chosen
+    }
+
+    fn cap_for(
+        &self,
+        source: Source,
+        family: LayoutFamily,
+    ) -> (String, String, Option<String>, CapKind) {
+        let (own_legend, own_tip) = source_text(source, family);
+        let picked = self.picker_open && self.pending == Some(source);
+        if let Some(binding) = self
+            .config
+            .bindings
+            .iter()
+            .find(|binding| binding.source == source)
+        {
+            let (legend, tip) = output_text(binding.target, family);
+            let hover = format!("{own_tip} types {tip}");
+            let kind = if picked {
+                CapKind::Selected
+            } else {
+                CapKind::Bound
+            };
+            return (legend, hover, Some(own_legend), kind);
+        }
+        let blocked = source_taken(source, &self.config.bindings);
+        let kind = if blocked {
+            CapKind::Dim
+        } else if picked {
+            CapKind::Selected
+        } else {
+            CapKind::Plain
+        };
+        let tip = if blocked {
+            format!("{own_tip} is already used")
+        } else {
+            own_tip
+        };
+        (own_legend, tip, None, kind)
+    }
+
     fn header(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-            paint_mark(ui.painter(), rect, palette.accent);
-            ui.label(RichText::new("Blind Bind").color(palette.text).strong().size(16.0));
-            ui.label(
-                RichText::new(ellipsize(&self.product_name, 28))
-                    .color(palette.muted)
-                    .size(13.0),
-            )
-            .on_hover_text(&self.product_name);
-            ui.label(
-                RichText::new(format!("{}   {}", self.layout().label(), self.config.size.label()))
-                    .color(palette.text)
-                    .size(13.0),
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let side = 36.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+            let texture = self.logo_texture(ui.ctx());
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
             );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Blind-Binder").color(palette.text).strong().size(18.0));
+                let meta = format!(
+                    "{}   ·   {}   ·   {}",
+                    ellipsize(&self.product_name, 22),
+                    self.layout().label(),
+                    self.config.size.label()
+                );
+                ui.label(RichText::new(meta).color(palette.muted).size(12.0))
+                    .on_hover_text(&self.product_name);
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let theme_icon = match self.config.theme {
                     ThemePref::Auto => regular::MONITOR,
                     ThemePref::Dark => regular::MOON,
@@ -495,13 +765,7 @@ impl BlindBind {
                     self.last_poll = Instant::now();
                     self.save();
                 }
-                let power_tip = if self.config.enabled {
-                    "Turn bindings off"
-                } else {
-                    "Turn bindings on"
-                };
-                if icon_button(ui, regular::POWER, power_tip, self.config.enabled, palette).clicked()
-                {
+                if status_pill(ui, self.config.enabled, palette).clicked() {
                     self.config.enabled = !self.config.enabled;
                     self.save();
                     self.sync_tray();
@@ -563,13 +827,17 @@ impl BlindBind {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                 }
-                if self.capturing {
-                    ui.label(
-                        RichText::new("Press a key or mouse button")
-                            .color(palette.text)
-                            .size(14.0),
-                    );
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let count = self.config.bindings.len();
+                    let summary = if !self.config.enabled {
+                        "Off".to_string()
+                    } else if count == 1 {
+                        "1 binding".to_string()
+                    } else {
+                        format!("{count} bindings")
+                    };
+                    ui.label(RichText::new(summary).color(palette.muted).size(12.0));
+                });
             });
             ui.add_space(10.0);
             let bindings = self.config.bindings.clone();
@@ -577,20 +845,22 @@ impl BlindBind {
             let width = ui.available_width();
             let mut edit = None;
             let mut remove = None;
+            let list_h = (ui.available_height() - 4.0).max(72.0);
             ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .max_height(list_h)
                 .show(ui, |ui| {
                     ui.set_width(width);
                     if bindings.is_empty() && !self.capturing {
                         ui.label(
-                            RichText::new("No bindings yet")
+                            RichText::new("Bindings show up here.")
                                 .color(palette.muted)
                                 .size(13.0),
                         );
                         return;
                     }
                     for (index, binding) in bindings.iter().enumerate() {
-                        match binding_row(ui, binding, layout, palette) {
+                        match binding_row(ui, binding, layout, self.editing == Some(index), palette) {
                             RowAction::Edit => edit = Some(index),
                             RowAction::Delete => remove = Some(index),
                             RowAction::None => {}
@@ -621,14 +891,28 @@ impl BlindBind {
         let response = egui::Modal::new(egui::Id::unique("blind-bind-targets"))
             .frame(card(palette))
             .show(ctx, |ui| {
-                ui.set_min_size(vec2(460.0, 280.0));
-                ui.set_max_width(620.0);
+                ui.set_min_size(vec2(520.0, 300.0));
+                ui.set_max_width(680.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if let Some(source) = self.pending {
                         let (legend, tip) = source_text(source, layout);
-                        let _ = keycap(ui, &legend, &tip, chip_width(&legend), 32.0, true, palette);
+                        let _ = keycap(
+                            ui,
+                            &legend,
+                            &tip,
+                            chip_width(&legend),
+                            32.0,
+                            CapKind::Selected,
+                            None,
+                            palette,
+                        );
                         icon_label(ui, regular::ARROW_RIGHT, palette.accent, 16.0);
+                        ui.label(
+                            RichText::new("Choose what it types")
+                                .color(palette.muted)
+                                .size(13.0),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, regular::X, "Close", false, palette).clicked() {
@@ -641,54 +925,124 @@ impl BlindBind {
                     ui.label(RichText::new("No keys left").color(palette.muted).size(13.0));
                     return;
                 }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.picker_query)
+                        .hint_text("Search")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(8.0);
+                let query = self.picker_query.trim().to_lowercase();
                 let width = ui.available_width();
+                let mut any = false;
                 ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     ui.set_width(width);
-                    if !characters.is_empty() {
-                        ui.horizontal(|ui| {
-                            marker(ui, regular::TRANSLATE, "Characters from other layouts", 22.0, palette);
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            for ch in &characters {
-                                let legend = ch.to_string();
-                                let tip = character_tip(*ch);
-                                let selected = current == Some(Output::Char(*ch));
-                                if keycap(ui, &legend, tip, 40.0, 40.0, selected, palette).clicked() {
-                                    chosen = Some(Output::Char(*ch));
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
                     for group in Group::all() {
                         let group_keys: Vec<Key> = keys
                             .iter()
                             .copied()
-                            .filter(|key| key.group() == *group)
+                            .filter(|key| key.group() == *group && key_matches(*key, layout, &query))
                             .collect();
                         if group_keys.is_empty() {
                             continue;
                         }
+                        any = true;
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            marker(ui, group_icon(*group), group.tip(), 22.0, palette);
-                        });
+                        section_heading(ui, group_icon(*group), group.tip(), palette);
+                        ui.add_space(4.0);
+                        if let Some(rows) = group_cluster(*group) {
+                            for row in rows {
+                                if !row.iter().any(|cell| match cell {
+                                    Cell::Key(key, _) => group_keys.contains(key),
+                                    Cell::Gap(_) => false,
+                                }) {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for cell in row {
+                                        match cell {
+                                            Cell::Gap(units) => {
+                                                ui.add_space(units_px(units));
+                                            }
+                                            Cell::Key(key, units) => {
+                                                let width = units_px(units);
+                                                if !group_keys.contains(&key) {
+                                                    ui.add_space(width);
+                                                    continue;
+                                                }
+                                                let legend = layout::legend(key, layout);
+                                                let tip = layout::tip(key, layout);
+                                                let kind = if current == Some(Output::Key(key)) {
+                                                    CapKind::Selected
+                                                } else {
+                                                    CapKind::Plain
+                                                };
+                                                if keycap(ui, legend, tip, width, 34.0, kind, None, palette)
+                                                    .clicked()
+                                                {
+                                                    chosen = Some(Output::Key(key));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        } else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                for key in group_keys {
+                                    let legend = layout::legend(key, layout);
+                                    let tip = layout::tip(key, layout);
+                                    let kind = if current == Some(Output::Key(key)) {
+                                        CapKind::Selected
+                                    } else {
+                                        CapKind::Plain
+                                    };
+                                    if keycap(ui, legend, tip, 52.0, 34.0, kind, None, palette).clicked()
+                                    {
+                                        chosen = Some(Output::Key(key));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let shown_chars: Vec<char> = characters
+                        .iter()
+                        .copied()
+                        .filter(|ch| char_matches(*ch, &query))
+                        .collect();
+                    if !shown_chars.is_empty() {
+                        any = true;
+                        ui.add_space(6.0);
+                        section_heading(
+                            ui,
+                            regular::TRANSLATE,
+                            "Characters from other layouts",
+                            palette,
+                        );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            for key in group_keys {
-                                let legend = layout::legend(key, layout);
-                                let tip = layout::tip(key, layout);
-                                let selected = current == Some(Output::Key(key));
-                                if keycap(ui, legend, tip, 52.0, 40.0, selected, palette).clicked() {
-                                    chosen = Some(Output::Key(key));
+                            for ch in shown_chars {
+                                let legend = ch.to_string();
+                                let tip = character_tip(ch);
+                                let kind = if current == Some(Output::Char(ch)) {
+                                    CapKind::Selected
+                                } else {
+                                    CapKind::Plain
+                                };
+                                if keycap(ui, &legend, tip, 40.0, 36.0, kind, None, palette).clicked()
+                                {
+                                    chosen = Some(Output::Char(ch));
                                 }
                             }
                         });
                     }
                 });
+                if !any {
+                    ui.label(RichText::new("No matches").color(palette.muted).size(13.0));
+                }
             });
         if let Some(target) = chosen {
             self.choose_target(target);
@@ -735,38 +1089,57 @@ fn binding_row(
     ui: &mut egui::Ui,
     binding: &Binding,
     layout: LayoutFamily,
+    active: bool,
     palette: &Palette,
 ) -> RowAction {
     let mut action = RowAction::None;
+    let stroke = if active {
+        Stroke::new(1.5, palette.accent)
+    } else {
+        Stroke::new(1.0, palette.key_line)
+    };
     egui::Frame::new()
         .fill(palette.key)
-        .stroke(Stroke::new(1.0, palette.key_line))
-        .corner_radius(6)
+        .stroke(stroke)
+        .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.vertical(|ui| {
-                    ui.add_space(1.0);
-                    let (legend, tip) = source_text(binding.source, layout);
-                    let _ = keycap(ui, &legend, &tip, chip_width(&legend), 32.0, false, palette);
-                });
-                ui.vertical(|ui| {
-                    ui.add_space(9.0);
-                    icon_label(ui, regular::ARROW_RIGHT, palette.accent, 16.0);
-                });
-                ui.vertical(|ui| {
-                    ui.add_space(1.0);
-                    let (legend, tip) = output_text(binding.target, layout);
-                    let _ = keycap(ui, &legend, &tip, chip_width(&legend), 32.0, false, palette);
-                });
+                let (legend, tip) = source_text(binding.source, layout);
+                let _ = keycap(
+                    ui,
+                    &legend,
+                    &tip,
+                    chip_width(&legend),
+                    32.0,
+                    CapKind::Plain,
+                    None,
+                    palette,
+                );
+                ui.label(RichText::new(&tip).color(palette.text).size(13.0));
+                icon_label(ui, regular::ARROW_RIGHT, palette.accent, 16.0);
+                let (legend, tip) = output_text(binding.target, layout);
+                let _ = keycap(
+                    ui,
+                    &legend,
+                    &tip,
+                    chip_width(&legend),
+                    32.0,
+                    CapKind::Accent,
+                    None,
+                    palette,
+                );
+                ui.label(RichText::new(&tip).color(palette.text).size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if icon_button(ui, regular::TRASH, "Remove binding", false, palette).clicked() {
                         action = RowAction::Delete;
                     }
-                    if icon_button(ui, regular::PENCIL_SIMPLE, "Change key", false, palette).clicked()
+                    if icon_button(ui, regular::PENCIL_SIMPLE, "Change what it types", false, palette)
+                        .clicked()
                     {
                         action = RowAction::Edit;
                     }
@@ -777,14 +1150,18 @@ fn binding_row(
 }
 
 fn add_button(ui: &mut egui::Ui, listening: bool, palette: &Palette) -> egui::Response {
-    let label = if listening { "Listening" } else { "Add a key" };
+    let label = if listening { "Listening" } else { "Listen" };
     let icon = if listening {
         regular::CROSSHAIR
     } else {
         regular::PLUS
     };
-    let tip = if listening { "Cancel" } else { "Add a key" };
-    let (rect, response) = ui.allocate_exact_size(vec2(148.0, 34.0), Sense::click());
+    let tip = if listening {
+        "Cancel"
+    } else {
+        "Press a key or mouse button"
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(128.0, 34.0), Sense::click());
     let hot = listening || response.hovered();
     let fill = if hot { palette.accent } else { palette.key };
     let text_color = if hot { palette.on_accent } else { palette.text };
@@ -813,6 +1190,67 @@ fn add_button(ui: &mut egui::Ui, listening: bool, palette: &Palette) -> egui::Re
     response.on_hover_text(tip)
 }
 
+fn status_pill(ui: &mut egui::Ui, enabled: bool, palette: &Palette) -> egui::Response {
+    let label = if enabled { "On" } else { "Off" };
+    let tip = if enabled {
+        "Turn bindings off"
+    } else {
+        "Turn bindings on"
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(68.0, 30.0), Sense::click());
+    let fill = if enabled { palette.accent } else { palette.key };
+    let text_color = if enabled { palette.on_accent } else { palette.muted };
+    let stroke = if enabled {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, palette.key_line)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(15),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    icon_in(
+        ui,
+        regular::POWER,
+        Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(16.0, 16.0)),
+        text_color,
+        14.0,
+    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), text_color);
+    ui.painter().galley(
+        pos2(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    response.on_hover_text(tip)
+}
+
+fn wide_legend(key: Key, width: f32) -> Option<String> {
+    if width < 54.0 {
+        return None;
+    }
+    Some(
+        match key {
+            Key::Backspace => "Bksp",
+            Key::Caps => "Caps",
+            Key::Enter => "Enter",
+            Key::LShift | Key::RShift => "Shift",
+            Key::LCtrl | Key::RCtrl => "Ctrl",
+            Key::LAlt | Key::RAlt => "Alt",
+            Key::LWin | Key::RWin => "Win",
+            Key::Tab => "Tab",
+            Key::Menu => "Menu",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 fn chip_width(legend: &str) -> f32 {
     (legend.chars().count() as f32 * 9.0 + 20.0).clamp(48.0, 120.0)
 }
@@ -821,6 +1259,25 @@ fn show_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn set_hwnd_visible(hwnd: isize, visible: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE,
+    };
+    let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe {
+        if visible {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
 }
 
 fn fit_range(value: f32, min: f32, max: f32) -> f32 {
@@ -840,48 +1297,164 @@ fn card(palette: &Palette) -> egui::Frame {
         .inner_margin(egui::Margin::same(10))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CapKind {
+    Plain,
+    Accent,
+    Selected,
+    Bound,
+    Dim,
+}
+
+enum Cell {
+    Gap(f32),
+    Key(Key, f32),
+}
+
 fn keycap(
     ui: &mut egui::Ui,
     legend: &str,
     tip: &str,
     width: f32,
     height: f32,
-    selected: bool,
+    kind: CapKind,
+    sub: Option<&str>,
     palette: &Palette,
 ) -> egui::Response {
     let width = width.round().max(1.0);
     let height = height.round().max(1.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let fill = if selected {
-        palette.selected
-    } else if response.hovered() {
-        palette.key_hover
+    let sense = if kind == CapKind::Dim {
+        Sense::hover()
     } else {
-        palette.key
+        Sense::click()
     };
-    let stroke = if selected || response.hovered() {
-        Stroke::new(1.6, palette.accent)
-    } else {
-        Stroke::new(1.0, palette.key_line)
-    };
-    ui.painter().rect(
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    paint_cap(
+        ui.painter(),
         rect,
-        CornerRadius::same(5),
-        fill,
+        legend,
+        sub,
+        kind,
+        response.hovered(),
+        palette,
+    );
+    response.on_hover_text(tip)
+}
+
+fn paint_cap(
+    painter: &egui::Painter,
+    rect: Rect,
+    legend: &str,
+    sub: Option<&str>,
+    kind: CapKind,
+    hovered: bool,
+    palette: &Palette,
+) {
+    let lip = if rect.height() >= 26.0 { 3.0 } else { 2.0 };
+    let radius = (rect.height() * 0.16).clamp(4.0, 7.0) as u8;
+    painter.rect_filled(rect, CornerRadius::same(radius), palette.key_lip);
+    let face = Rect::from_min_max(
+        rect.min,
+        pos2(rect.max.x, (rect.max.y - lip).max(rect.min.y + 1.0)),
+    );
+    let face_radius = CornerRadius {
+        nw: radius,
+        ne: radius,
+        sw: 2,
+        se: 2,
+    };
+    let face_fill = match kind {
+        CapKind::Selected => palette.selected,
+        CapKind::Bound => mix(palette.key_face, palette.selected, 0.72),
+        CapKind::Dim => palette.key,
+        CapKind::Plain | CapKind::Accent => {
+            if hovered {
+                palette.key_hover
+            } else {
+                palette.key_face
+            }
+        }
+    };
+    painter.rect_filled(face, face_radius, face_fill);
+    if kind != CapKind::Dim {
+        let sheen = Rect::from_min_max(face.min, pos2(face.max.x, face.min.y + 1.0));
+        let alpha = if matches!(kind, CapKind::Selected | CapKind::Bound) {
+            32
+        } else {
+            20
+        };
+        painter.rect_filled(sheen, 0.0, Color32::from_white_alpha(alpha));
+    }
+    let stroke = match kind {
+        CapKind::Selected => Stroke::new(1.8, palette.accent),
+        CapKind::Bound | CapKind::Accent => Stroke::new(1.5, palette.accent),
+        CapKind::Dim => Stroke::new(1.0, palette.key_line),
+        CapKind::Plain => {
+            if hovered {
+                Stroke::new(1.4, palette.accent)
+            } else {
+                Stroke::new(1.0, palette.key_line)
+            }
+        }
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(radius),
+        Color32::TRANSPARENT,
         stroke,
         StrokeKind::Inside,
     );
+
+    let show_sub = sub.is_some() && rect.height() >= 30.0;
+    if let Some(sub) = sub.filter(|_| show_sub) {
+        let galley =
+            painter.layout_no_wrap(sub.to_owned(), FontId::proportional(9.0), palette.muted);
+        painter.galley(
+            pos2(face.left() + 4.0, face.top() + 1.0),
+            galley,
+            palette.muted,
+        );
+    }
+
+    let text_top = if show_sub { face.top() + 9.0 } else { face.top() };
+    let text_rect = Rect::from_min_max(pos2(face.left() + 2.0, text_top), pos2(face.right() - 2.0, face.bottom()));
     let chars = legend.chars().count().max(1);
     let font_size = match chars {
-        1 => height * 0.46,
-        2 => height * 0.36,
-        3 => height * 0.30,
-        _ => fit_range(height * 0.42 / (chars as f32 * 0.28), 8.0, height * 0.34),
+        1 => text_rect.height() * 0.52,
+        2 => text_rect.height() * 0.42,
+        3 => text_rect.height() * 0.34,
+        _ => fit_range(
+            text_rect.width() * 0.72 / chars as f32,
+            8.0,
+            text_rect.height() * 0.36,
+        ),
     };
-    let color = palette.key_text;
-    let galley = ui.painter().layout_no_wrap(legend.to_owned(), FontId::proportional(font_size), color);
-    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, color);
-    response.on_hover_text(tip)
+    let color = match kind {
+        CapKind::Bound => remap_color(palette),
+        CapKind::Dim => palette.muted,
+        _ => palette.key_text,
+    };
+    let galley =
+        painter.layout_no_wrap(legend.to_owned(), FontId::proportional(font_size), color);
+    painter.galley(text_rect.center() - galley.size() * 0.5, galley, color);
+}
+
+fn mix(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (from.r() as f32 * inv + to.r() as f32 * t) as u8,
+        (from.g() as f32 * inv + to.g() as f32 * t) as u8,
+        (from.b() as f32 * inv + to.b() as f32 * t) as u8,
+    )
+}
+
+fn remap_color(palette: &Palette) -> Color32 {
+    if palette.bg.r() > 180 {
+        Color32::from_rgb(0x8C, 0x68, 0x00)
+    } else {
+        palette.accent
+    }
 }
 
 fn icon_button(
@@ -925,7 +1498,152 @@ fn icon_in(ui: &mut egui::Ui, icon: &str, rect: Rect, color: Color32, size: f32)
 
 fn text_chip(ui: &mut egui::Ui, text: &str, selected: bool, palette: &Palette) -> egui::Response {
     let width = (text.len() as f32 * 7.4 + 18.0).max(42.0);
-    keycap(ui, text, text, width, 28.0, selected, palette)
+    let kind = if selected {
+        CapKind::Selected
+    } else {
+        CapKind::Plain
+    };
+    keycap(ui, text, text, width, 28.0, kind, None, palette)
+}
+
+fn units_px(units: f32) -> f32 {
+    let unit = 36.0;
+    let gap = 4.0;
+    if units <= 1.0 {
+        (unit * units).round().max(1.0)
+    } else {
+        (units * unit + (units - 1.0) * gap).round()
+    }
+}
+
+fn key_matches(key: Key, layout: LayoutFamily, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let legend = layout::legend(key, layout).to_lowercase();
+    let tip = layout::tip(key, layout).to_lowercase();
+    legend.contains(query) || tip.contains(query)
+}
+
+fn char_matches(ch: char, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let legend = ch.to_string().to_lowercase();
+    let tip = character_tip(ch).to_lowercase();
+    legend.contains(query) || tip.contains(query)
+}
+
+fn group_cluster(group: Group) -> Option<Vec<Vec<Cell>>> {
+    match group {
+        Group::Function => Some(vec![f_band(1, 12), f_band(13, 24)]),
+        Group::Nav => Some(vec![
+            vec![
+                Cell::Key(Key::Print, 1.0),
+                Cell::Key(Key::Scroll, 1.0),
+                Cell::Key(Key::Pause, 1.0),
+            ],
+            vec![
+                Cell::Key(Key::Insert, 1.0),
+                Cell::Key(Key::Home, 1.0),
+                Cell::Key(Key::PageUp, 1.0),
+            ],
+            vec![
+                Cell::Key(Key::Delete, 1.0),
+                Cell::Key(Key::End, 1.0),
+                Cell::Key(Key::PageDown, 1.0),
+            ],
+        ]),
+        Group::Arrows => Some(vec![
+            vec![Cell::Gap(1.0), Cell::Key(Key::Up, 1.0), Cell::Gap(1.0)],
+            vec![
+                Cell::Key(Key::Left, 1.0),
+                Cell::Key(Key::Down, 1.0),
+                Cell::Key(Key::Right, 1.0),
+            ],
+        ]),
+        Group::Numpad => Some(vec![
+            vec![
+                Cell::Key(Key::NumLock, 1.0),
+                Cell::Key(Key::NumDivide, 1.0),
+                Cell::Key(Key::NumMultiply, 1.0),
+                Cell::Key(Key::NumMinus, 1.0),
+            ],
+            vec![
+                Cell::Key(Key::Num7, 1.0),
+                Cell::Key(Key::Num8, 1.0),
+                Cell::Key(Key::Num9, 1.0),
+                Cell::Key(Key::NumPlus, 1.0),
+            ],
+            vec![
+                Cell::Key(Key::Num4, 1.0),
+                Cell::Key(Key::Num5, 1.0),
+                Cell::Key(Key::Num6, 1.0),
+                Cell::Gap(1.0),
+            ],
+            vec![
+                Cell::Key(Key::Num1, 1.0),
+                Cell::Key(Key::Num2, 1.0),
+                Cell::Key(Key::Num3, 1.0),
+                Cell::Key(Key::NumEnter, 1.0),
+            ],
+            vec![
+                Cell::Key(Key::Num0, 2.0),
+                Cell::Key(Key::NumDot, 1.0),
+                Cell::Gap(1.0),
+            ],
+        ]),
+        Group::Extended | Group::Media => None,
+    }
+}
+
+fn f_band(from: u8, to: u8) -> Vec<Cell> {
+    let mut cells = Vec::new();
+    for n in from..=to {
+        if n > from && (n - from) % 4 == 0 {
+            cells.push(Cell::Gap(0.35));
+        }
+        cells.push(Cell::Key(fkey_key(n), 1.0));
+    }
+    cells
+}
+
+fn fkey_key(n: u8) -> Key {
+    match n {
+        1 => Key::F1,
+        2 => Key::F2,
+        3 => Key::F3,
+        4 => Key::F4,
+        5 => Key::F5,
+        6 => Key::F6,
+        7 => Key::F7,
+        8 => Key::F8,
+        9 => Key::F9,
+        10 => Key::F10,
+        11 => Key::F11,
+        12 => Key::F12,
+        13 => Key::F13,
+        14 => Key::F14,
+        15 => Key::F15,
+        16 => Key::F16,
+        17 => Key::F17,
+        18 => Key::F18,
+        19 => Key::F19,
+        20 => Key::F20,
+        21 => Key::F21,
+        22 => Key::F22,
+        23 => Key::F23,
+        24 => Key::F24,
+        _ => Key::F1,
+    }
+}
+
+fn section_heading(ui: &mut egui::Ui, icon: &str, label: &str, palette: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        marker(ui, icon, label, 18.0, palette);
+        ui.label(RichText::new(label).color(palette.muted).size(12.0));
+    });
 }
 
 fn is_numpad(key: Key) -> bool {
@@ -1135,15 +1853,24 @@ fn group_icon(group: Group) -> &'static str {
     }
 }
 
-fn paint_mark(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let stroke = Stroke::new(2.1, color);
-    let center = rect.center();
-    let span = rect.height() * 0.22;
-    for shift in [0.0, span * 0.9] {
-        let x = center.x - span * 0.15 + shift;
-        painter.line_segment([pos2(x - span, center.y - span), pos2(x, center.y)], stroke);
-        painter.line_segment([pos2(x, center.y), pos2(x - span, center.y + span)], stroke);
-    }
+fn logo_source() -> &'static image::RgbaImage {
+    use std::sync::OnceLock;
+    static LOGO: OnceLock<image::RgbaImage> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        image::load_from_memory(include_bytes!("../assets/logo.png"))
+            .expect("assets/logo.png")
+            .to_rgba8()
+    })
+}
+
+fn logo_rgba(size: u32) -> Vec<u8> {
+    image::imageops::resize(
+        logo_source(),
+        size,
+        size,
+        image::imageops::FilterType::Lanczos3,
+    )
+    .into_raw()
 }
 
 fn ellipsize(text: &str, max: usize) -> String {
@@ -1156,58 +1883,18 @@ fn ellipsize(text: &str, max: usize) -> String {
 }
 
 pub fn app_icon(size: u32) -> Vec<u8> {
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
-    let side = size as i32;
-    let radius = side / 6;
-    let margin = side / 12;
-    for y in 0..side {
-        for x in 0..side {
-            if !inside_round_rect(x, y, margin, side - margin, radius) {
-                continue;
-            }
-            let index = ((y as u32 * size + x as u32) * 4) as usize;
-            pixels[index] = 0x17;
-            pixels[index + 1] = 0x17;
-            pixels[index + 2] = 0x1A;
-            pixels[index + 3] = 255;
-            if chevron(x, y, side, side / 2 - side / 14) || chevron(x, y, side, side / 2 + side / 10) {
-                pixels[index] = 0xF5;
-                pixels[index + 1] = 0xC4;
-                pixels[index + 2] = 0x00;
-            }
+    logo_rgba(size)
+}
+
+impl BlindBind {
+    fn logo_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        if let Some(texture) = &self.logo {
+            return texture.clone();
         }
+        let size = 256;
+        let image = egui::ColorImage::from_rgba_unmultiplied([size, size], &logo_rgba(size as u32));
+        let texture = ctx.load_texture("logo", image, egui::TextureOptions::LINEAR);
+        self.logo = Some(texture.clone());
+        texture
     }
-    pixels
-}
-
-fn inside_round_rect(x: i32, y: i32, min: i32, max: i32, radius: i32) -> bool {
-    if x < min || y < min || x >= max || y >= max {
-        return false;
-    }
-    let cx = if x < min + radius {
-        min + radius
-    } else if x >= max - radius {
-        max - radius - 1
-    } else {
-        x
-    };
-    let cy = if y < min + radius {
-        min + radius
-    } else if y >= max - radius {
-        max - radius - 1
-    } else {
-        y
-    };
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= radius * radius
-}
-
-fn chevron(x: i32, y: i32, side: i32, origin_x: i32) -> bool {
-    let mid = side / 2;
-    let arm = side / 5;
-    let thickness = (side / 18).max(2);
-    let dx = x - origin_x;
-    let dy = (y - mid).abs();
-    dy <= arm && (dx - (arm - dy)).abs() <= thickness && dx >= -thickness
 }

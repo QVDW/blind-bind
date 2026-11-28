@@ -10,10 +10,13 @@ pub struct Palette {
     pub accent: Color32,
     pub on_accent: Color32,
     pub key: Color32,
+    pub key_face: Color32,
+    pub key_lip: Color32,
     pub key_line: Color32,
     pub key_text: Color32,
     pub key_hover: Color32,
     pub selected: Color32,
+    pub deck: Color32,
 }
 
 impl Palette {
@@ -27,10 +30,13 @@ impl Palette {
             accent: Color32::from_rgb(0xF5, 0xC4, 0x00),
             on_accent: Color32::from_rgb(0x1A, 0x14, 0x00),
             key: Color32::from_rgb(0x22, 0x22, 0x26),
+            key_face: Color32::from_rgb(0x2C, 0x2C, 0x32),
+            key_lip: Color32::from_rgb(0x10, 0x10, 0x12),
             key_line: Color32::from_rgb(0x3A, 0x3A, 0x40),
             key_text: Color32::from_rgb(0xE8, 0xE8, 0xEA),
-            key_hover: Color32::from_rgb(0x2C, 0x2C, 0x32),
+            key_hover: Color32::from_rgb(0x38, 0x38, 0x40),
             selected: Color32::from_rgb(0x3A, 0x34, 0x14),
+            deck: Color32::from_rgb(0x0A, 0x0A, 0x0C),
         }
     }
 
@@ -44,10 +50,13 @@ impl Palette {
             accent: Color32::from_rgb(0xC9, 0xA0, 0x00),
             on_accent: Color32::from_rgb(0x1A, 0x14, 0x00),
             key: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            key_face: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            key_lip: Color32::from_rgb(0xC4, 0xC4, 0xCC),
             key_line: Color32::from_rgb(0xD0, 0xD0, 0xD6),
             key_text: Color32::from_rgb(0x16, 0x16, 0x1A),
             key_hover: Color32::from_rgb(0xF3, 0xF1, 0xE6),
             selected: Color32::from_rgb(0xF3, 0xE7, 0xA8),
+            deck: Color32::from_rgb(0xD4, 0xD4, 0xDC),
         }
     }
 
